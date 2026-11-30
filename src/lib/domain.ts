@@ -5,7 +5,10 @@ import { z } from "zod";
  * Types are inferred from the zod schemas so validation and typing never drift.
  */
 
-// ---- Ingestion: ADO ticket + GitHub PRs -------------------------------------
+export const testTypeSchema = z.enum(["unit", "e2e"]);
+export type TestType = z.infer<typeof testTypeSchema>;
+
+// ---- Analysis: ADO work item + GitHub code -----------------------------------
 
 export const pullRequestRefSchema = z.object({
   owner: z.string(),
@@ -33,6 +36,7 @@ export type PullRequestDiff = z.infer<typeof pullRequestDiffSchema>;
 
 export const workItemSchema = z.object({
   id: z.number().int(),
+  /** Bug, User Story, Task, … */
   type: z.string(),
   title: z.string(),
   description: z.string(),
@@ -43,8 +47,6 @@ export const workItemSchema = z.object({
   pullRequests: z.array(pullRequestRefSchema),
 });
 export type WorkItem = z.infer<typeof workItemSchema>;
-
-// ---- Impact map -------------------------------------------------------------
 
 export const riskSchema = z.enum(["high", "medium", "low"]);
 export type Risk = z.infer<typeof riskSchema>;
@@ -57,34 +59,54 @@ export const impactedModuleSchema = z.object({
 });
 export type ImpactedModule = z.infer<typeof impactedModuleSchema>;
 
-export const ingestResultSchema = z.object({
+export const codeSnippetSchema = z.object({
+  /** owner/name */
+  repo: z.string(),
+  path: z.string(),
+  /** A file changed by a linked PR, or found by searching the configured repo. */
+  source: z.enum(["pr", "search"]),
+  content: z.string(),
+  truncated: z.boolean(),
+});
+export type CodeSnippet = z.infer<typeof codeSnippetSchema>;
+
+export const analysisSchema = z.object({
   workItem: workItemSchema,
   pullRequests: z.array(pullRequestDiffSchema),
   impact: z.array(impactedModuleSchema),
+  codeContext: z.array(codeSnippetSchema),
+  /** Non-fatal problems (e.g. a PR that couldn't be read) to show the user. */
+  warnings: z.array(z.string()),
   /** True when the data came from built-in samples rather than live ADO/GitHub. */
   mocked: z.boolean(),
 });
-export type IngestResult = z.infer<typeof ingestResultSchema>;
+export type Analysis = z.infer<typeof analysisSchema>;
 
-// ---- Checkpoint 1: scope (titles only) ---------------------------------------
+// ---- Test case summaries (editable grid) -------------------------------------
+
+export const categorySchema = z.enum(["functional", "regression", "edge", "negative"]);
+export type Category = z.infer<typeof categorySchema>;
 
 export const scenarioSchema = z.object({
-  id: z.string(),
+  id: z.string().min(1),
   title: z.string(),
-  category: z.enum(["functional", "regression", "edge", "negative"]),
-  rationale: z.string(),
-  /** Set when an existing test case in the target suite has a similar title. */
+  summary: z.string(),
+  category: categorySchema,
+  /** Set when a test case with a similar title already exists in the target suite. */
   possibleDuplicate: z.boolean().optional(),
 });
 export type Scenario = z.infer<typeof scenarioSchema>;
 
-export const scopeProposalSchema = z.object({
-  ticketIntent: z.string(),
-  scenarios: z.array(scenarioSchema),
-});
-export type ScopeProposal = z.infer<typeof scopeProposalSchema>;
+export interface SummariesResult {
+  testType: TestType;
+  ticketIntent: string;
+  scenarios: Scenario[];
+  /** The assistant's chat reply describing what it proposed or changed. */
+  reply?: string;
+  warnings: string[];
+}
 
-// ---- Generation: full test cases --------------------------------------------
+// ---- Detailed test cases (editable) ------------------------------------------
 
 export const testStepSchema = z.object({
   action: z.string(),
@@ -93,34 +115,42 @@ export const testStepSchema = z.object({
 export type TestStep = z.infer<typeof testStepSchema>;
 
 export const testCaseSchema = z.object({
-  scenarioId: z.string(),
-  title: z.string(),
+  scenarioId: z.string().min(1),
+  testType: testTypeSchema,
+  title: z.string().min(1),
   preconditions: z.string(),
   steps: z.array(testStepSchema).min(1),
   /** ADO priority: 1 (highest) – 4 (lowest). */
   priority: z.number().int().min(1).max(4),
   tags: z.array(z.string()),
-  /** HelpDoc sections the steps were grounded in, e.g. "export.md › Exporting a grid". */
-  helpDocRefs: z.array(z.string()),
+  /** Support-doc sections the steps were grounded in. */
+  docRefs: z.array(z.string()),
 });
 export type TestCase = z.infer<typeof testCaseSchema>;
 
-// ---- Export: publish to Azure Test Plans -------------------------------------
+export interface TestCasesResult {
+  testCases: TestCase[];
+  reply?: string;
+  warnings: string[];
+}
 
-export const publishedItemSchema = z.object({
-  scenarioId: z.string(),
-  title: z.string(),
-  workItemId: z.number().int().optional(),
-  url: z.string().optional(),
-  error: z.string().optional(),
-});
-export type PublishedItem = z.infer<typeof publishedItemSchema>;
+// ---- Upload to Azure Test Plans ----------------------------------------------
 
-export const publishResultSchema = z.object({
-  items: z.array(publishedItemSchema),
-  /** True when all created test cases were added to the requested suite. */
-  suiteLinked: z.boolean(),
-  suiteError: z.string().optional(),
-  mocked: z.boolean(),
-});
-export type PublishResult = z.infer<typeof publishResultSchema>;
+export interface UploadedItem {
+  scenarioId: string;
+  title: string;
+  /** The created ADO Test Case work item ID. */
+  testCaseId?: number;
+  url?: string;
+  error?: string;
+}
+
+export interface UploadResult {
+  items: UploadedItem[];
+  planId: number;
+  suiteId: number;
+  /** True when every created test case was added to the suite. */
+  suiteLinked: boolean;
+  suiteError?: string;
+  mocked: boolean;
+}

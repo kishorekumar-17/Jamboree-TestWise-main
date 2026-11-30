@@ -1,8 +1,16 @@
 import type { z } from "zod";
 import { AppError } from "./errors";
 
+/** Maps any thrown error to a `{ error }` JSON response. */
+export function errorResponse(err: unknown): Response {
+  const status = err instanceof AppError ? err.status : 500;
+  const message = err instanceof Error ? err.message : "Unexpected error";
+  if (status >= 500) console.error(err);
+  return Response.json({ error: message }, { status });
+}
+
 /**
- * Shared wrapper for route handlers: parses + validates the JSON body,
+ * Shared wrapper for POST route handlers: parses + validates the JSON body,
  * runs the handler, and maps errors to `{ error }` JSON responses.
  */
 export async function handle<T>(
@@ -28,9 +36,6 @@ export async function handle<T>(
 
     return Response.json(await fn(parsed.data));
   } catch (err) {
-    const status = err instanceof AppError ? err.status : 500;
-    const message = err instanceof Error ? err.message : "Unexpected error";
-    if (status >= 500) console.error(err);
-    return Response.json({ error: message }, { status });
+    return errorResponse(err);
   }
 }

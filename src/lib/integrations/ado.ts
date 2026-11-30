@@ -1,5 +1,4 @@
-import { getConfig } from "../config";
-import { ConfigError } from "../errors";
+import { requireConfig } from "../config";
 import { fetchJson } from "../http";
 import type { PullRequestRef, TestCase, TestStep, WorkItem } from "../domain";
 
@@ -16,12 +15,7 @@ interface AdoContext {
 }
 
 function ctx(): AdoContext {
-  const c = getConfig();
-  if (!c.ADO_ORG_URL || !c.ADO_PROJECT || !c.ADO_PAT) {
-    throw new ConfigError(
-      "Azure DevOps is not configured. Set ADO_ORG_URL, ADO_PROJECT and ADO_PAT, or set USE_MOCKS=true.",
-    );
-  }
+  const c = requireConfig("Azure DevOps", ["ADO_ORG_URL", "ADO_PROJECT", "ADO_PAT"]);
   return {
     base: c.ADO_ORG_URL.replace(/\/+$/, ""),
     project: encodeURIComponent(c.ADO_PROJECT),

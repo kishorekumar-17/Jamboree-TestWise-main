@@ -1,162 +1,241 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
-  IngestResult,
-  PublishResult,
+  Analysis,
   Scenario,
-  ScopeProposal,
+  SummariesResult,
   TestCase,
+  TestCasesResult,
+  TestType,
+  UploadResult,
 } from "@/lib/domain";
+import type { PublicConfig } from "@/lib/public-config";
+import { errorText, getJson, postJson } from "./api-client";
+import { ChatPanel, type ChatMessage } from "./ChatPanel";
+import { ConfigPanel } from "./ConfigPanel";
+import { SummaryGrid, type ScenarioRow } from "./SummaryGrid";
+import { findTestCaseProblems, TestCaseEditor } from "./TestCaseEditor";
+import { Alert, Badge, inputCls, primaryButtonCls, secondaryButtonCls, Section, Warnings } from "./ui";
+import { UploadPanel, type UploadStage } from "./UploadPanel";
 
-type Busy = "ingest" | "scope" | "generate" | "publish" | null;
-type ChatMessage = { role: "user" | "assistant"; text: string };
+type Busy = "analyze" | "unit" | "e2e" | "refineSummaries" | "generate" | "refineCases" | "upload" | null;
 
-async function post<T>(url: string, body: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data: unknown = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error((data as { error?: string }).error ?? `Request failed (${res.status})`);
-  }
-  return data as T;
-}
+const typeLabel: Record<TestType, string> = { unit: "Unit", e2e: "E2E" };
+
+const riskTone = { high: "danger", medium: "warning", low: "success" } as const;
 
 const toId = (s: string) => {
-  const n = Number(s);
+  const n = Number(s.trim());
   return Number.isInteger(n) && n > 0 ? n : undefined;
 };
 
-const inputCls =
-  "rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100";
-const buttonCls =
-  "rounded-md bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50";
-const cardCls =
-  "rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/60";
-
-function Section({ step, title, children }: { step: number; title: string; children: React.ReactNode }) {
-  return (
-    <section className={cardCls}>
-      <h2 className="mb-3 flex items-center gap-2 text-lg font-semibold">
-        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-sky-600 text-xs text-white">
-          {step}
-        </span>
-        {title}
-      </h2>
-      {children}
-    </section>
-  );
-}
-
-const riskColor = {
-  high: "bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300",
-  medium: "bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300",
-  low: "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300",
-} as const;
+const toScenario = ({ id, title, summary, category }: ScenarioRow): Scenario => ({ id, title, summary, category });
 
 export function Workbench() {
-  const [adoId, setAdoId] = useState("");
-  const [planId, setPlanId] = useState("");
-  const [suiteId, setSuiteId] = useState("");
+  const [config, setConfig] = useState<PublicConfig | null>(null);
+  const [configError, setConfigError] = useState<string | null>(null);
+
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const [ingest, setIngest] = useState<IngestResult | null>(null);
-  const [scope, setScope] = useState<ScopeProposal | null>(null);
-  const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [chat, setChat] = useState<ChatMessage[]>([]);
-  const [feedback, setFeedback] = useState("");
-  const [testCases, setTestCases] = useState<TestCase[] | null>(null);
-  const [published, setPublished] = useState<PublishResult | null>(null);
+  // 1. Analyze
+  const [workItemId, setWorkItemId] = useState("");
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
 
-  async function run(kind: Exclude<Busy, null>, fn: () => Promise<void>) {
+  // 2. Summaries grid
+  const [testType, setTestType] = useState<TestType | null>(null);
+  const [ticketIntent, setTicketIntent] = useState("");
+  const [rows, setRows] = useState<ScenarioRow[]>([]);
+  const [summaryChat, setSummaryChat] = useState<ChatMessage[]>([]);
+  const [summaryWarnings, setSummaryWarnings] = useState<string[]>([]);
+
+  // 3. Detailed test cases
+  const [testCases, setTestCases] = useState<TestCase[] | null>(null);
+  const [caseChat, setCaseChat] = useState<ChatMessage[]>([]);
+  const [caseWarnings, setCaseWarnings] = useState<string[]>([]);
+
+  // 4. Upload
+  const [uploadStage, setUploadStage] = useState<UploadStage | null>(null);
+  const [planId, setPlanId] = useState("");
+  const [suiteId, setSuiteId] = useState("");
+  const [result, setResult] = useState<UploadResult | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getJson<PublicConfig>("/api/config")
+      .then((c) => {
+        if (cancelled) return;
+        setConfig(c);
+        if (c.testPlanId) setPlanId(String(c.testPlanId));
+        if (c.testSuiteId) setSuiteId(String(c.testSuiteId));
+      })
+      .catch((e) => !cancelled && setConfigError(errorText(e)));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function run(kind: Exclude<Busy, null>, fn: () => Promise<void>, onError?: (message: string) => void) {
     setBusy(kind);
     setError(null);
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Something went wrong");
+      if (onError) onError(errorText(e));
+      else setError(errorText(e));
     } finally {
       setBusy(null);
     }
   }
 
-  const scopeRequest = (extra: object) => ({
-    ...extra,
-    planId: toId(planId),
-    suiteId: toId(suiteId),
-  });
+  function clearTestCases() {
+    setTestCases(null);
+    setCaseChat([]);
+    setCaseWarnings([]);
+    setUploadStage(null);
+    setResult(null);
+  }
 
-  function start() {
-    const id = toId(adoId);
-    if (!id) return setError("Enter a valid ADO work item ID.");
+  function clearSummaries() {
+    setTestType(null);
+    setTicketIntent("");
+    setRows([]);
+    setSummaryChat([]);
+    setSummaryWarnings([]);
+    clearTestCases();
+  }
 
-    void run("ingest", async () => {
-      setScope(null);
-      setTestCases(null);
-      setPublished(null);
-      setChat([]);
+  function applySummaries(res: SummariesResult, previous: ScenarioRow[]) {
+    const wasSelected = new Map(previous.map((r) => [r.id, r.selected]));
+    setTicketIntent(res.ticketIntent);
+    setRows(res.scenarios.map((s) => ({ ...s, selected: wasSelected.get(s.id) ?? !s.possibleDuplicate })));
+    setSummaryWarnings(res.warnings);
+  }
 
-      const result = await post<IngestResult>("/api/ingest", { adoId: id });
-      setIngest(result);
+  /** Any change to the test cases invalidates an earlier confirmation. */
+  function editTestCases(next: TestCase[]) {
+    setTestCases(next);
+    setUploadStage((s) => (s === "confirmed" ? "preview" : s));
+  }
 
-      const proposal = await post<ScopeProposal>("/api/scope", scopeRequest({ ingest: result }));
-      setScope(proposal);
-      setSelected(Object.fromEntries(proposal.scenarios.map((s) => [s.id, !s.possibleDuplicate])));
+  // ---- Actions --------------------------------------------------------------
+
+  function analyzeWorkItem() {
+    const id = toId(workItemId);
+    if (!id) return setError("Enter a valid Azure DevOps work item ID (bug, user story or task).");
+    if ((rows.length > 0 || testCases) && !window.confirm("Analyze a new work item? Current summaries and test cases will be cleared.")) {
+      return;
+    }
+    void run("analyze", async () => {
+      setAnalysis(null);
+      clearSummaries();
+      setAnalysis(await postJson<Analysis>("/api/analyze", { workItemId: id }));
     });
   }
 
-  function refine() {
-    const message = feedback.trim();
-    if (!ingest || !scope || !message) return;
-
-    void run("scope", async () => {
-      setChat((c) => [...c, { role: "user", text: message }]);
-      setFeedback("");
-
-      const proposal = await post<ScopeProposal>(
-        "/api/scope",
-        scopeRequest({ ingest, feedback: message, previous: scope.scenarios }),
-      );
-      setScope(proposal);
-      setSelected((prev) => {
-        const next = { ...prev };
-        for (const s of proposal.scenarios) next[s.id] ??= !s.possibleDuplicate;
-        return next;
-      });
-      setChat((c) => [
-        ...c,
-        { role: "assistant", text: `Scope updated — now ${proposal.scenarios.length} scenarios.` },
-      ]);
+  function proposeSummaries(type: TestType) {
+    if (!analysis) return;
+    if (
+      (rows.length > 0 || testCases) &&
+      !window.confirm(`Create new ${typeLabel[type]} test summaries? Current summaries and test cases will be cleared.`)
+    ) {
+      return;
+    }
+    void run(type, async () => {
+      clearSummaries();
+      const res = await postJson<SummariesResult>("/api/summaries", { analysis, testType: type });
+      setTestType(type);
+      applySummaries(res, []);
+      setSummaryChat(res.reply ? [{ role: "assistant", text: res.reply }] : []);
     });
+  }
+
+  function refineSummaries(text: string) {
+    if (!analysis || !testType) return;
+    setSummaryChat((c) => [...c, { role: "user", text }]);
+    void run(
+      "refineSummaries",
+      async () => {
+        const res = await postJson<SummariesResult>("/api/summaries", {
+          analysis,
+          testType,
+          feedback: text,
+          previous: rows.map(toScenario),
+        });
+        applySummaries(res, rows);
+        setSummaryChat((c) => [
+          ...c,
+          { role: "assistant", text: res.reply ?? `Updated — ${res.scenarios.length} scenarios.` },
+        ]);
+      },
+      (message) => setSummaryChat((c) => [...c, { role: "error", text: message }]),
+    );
   }
 
   function generate() {
-    if (!ingest || !scope) return;
-    const scenarios: Scenario[] = scope.scenarios.filter((s) => selected[s.id]);
-    if (scenarios.length === 0) return setError("Select at least one scenario to generate.");
+    if (!analysis || !testType) return;
+    const chosen = rows.filter((r) => r.selected && r.title.trim());
+    if (chosen.length === 0) return setError("Tick at least one scenario that has a title.");
+    if (testCases && !window.confirm("Regenerate the test cases? Edits to the current test cases will be lost.")) return;
 
     void run("generate", async () => {
-      setPublished(null);
-      const res = await post<{ testCases: TestCase[] }>("/api/generate", { ingest, scenarios });
+      clearTestCases();
+      const res = await postJson<TestCasesResult>("/api/testcases/generate", {
+        analysis,
+        testType,
+        scenarios: chosen.map(toScenario),
+      });
       setTestCases(res.testCases);
+      setCaseWarnings(res.warnings);
     });
   }
 
-  function publish() {
+  function refineCases(text: string) {
+    if (!analysis || !testType || !testCases?.length) return;
+    setCaseChat((c) => [...c, { role: "user", text }]);
+    void run(
+      "refineCases",
+      async () => {
+        const res = await postJson<TestCasesResult>("/api/testcases/refine", {
+          analysis,
+          testType,
+          testCases,
+          feedback: text,
+        });
+        editTestCases(res.testCases);
+        setCaseWarnings(res.warnings);
+        setCaseChat((c) => [...c, { role: "assistant", text: res.reply ?? "Test cases updated." }]);
+      },
+      (message) => setCaseChat((c) => [...c, { role: "error", text: message }]),
+    );
+  }
+
+  function openPreview() {
+    if (!testCases?.length) return;
+    const problems = findTestCaseProblems(testCases);
+    if (problems.length > 0) return setError(`Fix these before uploading: ${problems.join(" ")}`);
+    setError(null);
+    setResult(null);
+    setUploadStage("preview");
+  }
+
+  function confirmUpload() {
+    setResult(null);
+    setUploadStage("confirmed");
+  }
+
+  function upload() {
+    if (!analysis || !testCases?.length) return;
     const plan = toId(planId);
     const suite = toId(suiteId);
-    if (!ingest || !testCases?.length) return;
-    if (!plan || !suite) return setError("Enter the Test Plan ID and Suite ID to publish to.");
+    if (!plan || !suite) return setError("Enter a valid Azure Test Plan ID and Test Suite ID.");
 
-    void run("publish", async () => {
-      setPublished(
-        await post<PublishResult>("/api/publish", {
+    void run("upload", async () => {
+      setResult(
+        await postJson<UploadResult>("/api/upload", {
           testCases,
-          workItemId: ingest.workItem.id,
+          workItemId: analysis.workItem.id,
           planId: plan,
           suiteId: suite,
         }),
@@ -164,203 +243,224 @@ export function Workbench() {
     });
   }
 
-  const selectedCount = scope?.scenarios.filter((s) => selected[s.id]).length ?? 0;
+  // ---- Render ---------------------------------------------------------------
+
+  const selectedCount = rows.filter((r) => r.selected && r.title.trim()).length;
+  const working = busy !== null;
 
   return (
     <div className="space-y-6">
-      <Section step={1} title="Start from an ADO ticket">
+      <ConfigPanel config={config} error={configError} />
+
+      {error && <Alert tone="danger">{error}</Alert>}
+
+      <Section step={1} title="Analyze an Azure DevOps work item">
         <div className="flex flex-wrap items-end gap-3">
           <label className="text-sm">
-            <span className="mb-1 block text-slate-500">Work item ID</span>
+            <span className="mb-1 block text-xs font-medium text-slate-500">Azure ID (bug, user story or task)</span>
             <input
-              className={`${inputCls} w-40`}
+              className={`${inputCls} w-56`}
               inputMode="numeric"
               placeholder="e.g. 123456"
-              value={adoId}
-              onChange={(e) => setAdoId(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && start()}
+              value={workItemId}
+              onChange={(e) => setWorkItemId(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && !working && analyzeWorkItem()}
             />
           </label>
-          <label className="text-sm">
-            <span className="mb-1 block text-slate-500">Test Plan ID (optional until publish)</span>
-            <input className={`${inputCls} w-40`} inputMode="numeric" value={planId} onChange={(e) => setPlanId(e.target.value)} />
-          </label>
-          <label className="text-sm">
-            <span className="mb-1 block text-slate-500">Suite ID</span>
-            <input className={`${inputCls} w-32`} inputMode="numeric" value={suiteId} onChange={(e) => setSuiteId(e.target.value)} />
-          </label>
-          <button className={buttonCls} onClick={start} disabled={busy !== null}>
-            {busy === "ingest" ? "Analysing…" : "Analyse ticket"}
+          <button className={primaryButtonCls} onClick={analyzeWorkItem} disabled={working}>
+            {busy === "analyze" ? "Analyzing…" : "Analyze"}
           </button>
         </div>
-        {error && (
-          <p role="alert" className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
-            {error}
-          </p>
+
+        {analysis && (
+          <div className="mt-5 space-y-4 border-t border-slate-200 pt-4 dark:border-slate-800">
+            <div>
+              <p className="flex flex-wrap items-center gap-2 font-medium">
+                <Badge tone="info">{analysis.workItem.type}</Badge>
+                {analysis.mocked ? (
+                  <span>#{analysis.workItem.id}</span>
+                ) : (
+                  <a className="underline" href={analysis.workItem.url} target="_blank" rel="noreferrer">
+                    #{analysis.workItem.id}
+                  </a>
+                )}
+                <span>{analysis.workItem.title}</span>
+                {analysis.mocked && <Badge tone="warning">Sample data</Badge>}
+              </p>
+              {analysis.workItem.description && (
+                <p className="mt-1 line-clamp-3 text-sm text-slate-600 dark:text-slate-400">
+                  {analysis.workItem.description}
+                </p>
+              )}
+            </div>
+
+            <div className="grid gap-4 text-sm md:grid-cols-3">
+              <div>
+                <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">Pull requests</p>
+                <ul className="space-y-1">
+                  {analysis.pullRequests.map((pr) => (
+                    <li key={pr.ref.url}>
+                      <a className="underline" href={pr.ref.url} target="_blank" rel="noreferrer">
+                        {pr.ref.repo}#{pr.ref.number}
+                      </a>{" "}
+                      {pr.title} <span className="text-slate-500">({pr.files.length} files)</span>
+                    </li>
+                  ))}
+                  {analysis.pullRequests.length === 0 && <li className="text-slate-500">None linked</li>}
+                </ul>
+              </div>
+              <div>
+                <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">Impacted modules</p>
+                <ul className="space-y-1">
+                  {analysis.impact.map((m) => (
+                    <li key={m.module} className="flex items-start gap-2">
+                      <Badge tone={riskTone[m.risk]}>{m.risk}</Badge>
+                      <span className="font-mono text-xs">{m.module}</span>
+                    </li>
+                  ))}
+                  {analysis.impact.length === 0 && <li className="text-slate-500">—</li>}
+                </ul>
+              </div>
+              <div>
+                <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">Code analyzed</p>
+                <ul className="space-y-1">
+                  {analysis.codeContext.map((c) => (
+                    <li key={`${c.repo}:${c.path}`} className="font-mono text-xs">
+                      {c.path}
+                      {c.source === "search" && <span className="text-slate-500"> (search)</span>}
+                      {c.truncated && <span className="text-slate-500"> (truncated)</span>}
+                    </li>
+                  ))}
+                  {analysis.codeContext.length === 0 && <li className="text-slate-500">—</li>}
+                </ul>
+              </div>
+            </div>
+
+            <Warnings items={analysis.warnings} />
+
+            <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+              <span className="text-sm text-slate-600 dark:text-slate-300">Generate test case summaries:</span>
+              <button className={primaryButtonCls} onClick={() => proposeSummaries("unit")} disabled={working}>
+                {busy === "unit" ? "Generating…" : "Unit Test"}
+              </button>
+              <button className={primaryButtonCls} onClick={() => proposeSummaries("e2e")} disabled={working}>
+                {busy === "e2e" ? "Generating…" : "E2E Test"}
+              </button>
+            </div>
+          </div>
         )}
       </Section>
 
-      {ingest && (
-        <Section step={2} title="Ticket & impact map">
-          {ingest.mocked && (
-            <p className="mb-3 inline-block rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-              Sample data (USE_MOCKS=true)
+      {testType && (
+        <Section
+          step={2}
+          title={`${typeLabel[testType]} test case summaries`}
+          actions={
+            <button className={primaryButtonCls} onClick={generate} disabled={working || selectedCount === 0}>
+              {busy === "generate"
+                ? "Generating…"
+                : `Generate Test Case${selectedCount === 1 ? "" : "s"} (${selectedCount})`}
+            </button>
+          }
+        >
+          {ticketIntent && (
+            <p className="mb-4 text-sm text-slate-600 dark:text-slate-300">
+              <span className="font-semibold">Ticket intent:</span> {ticketIntent}
             </p>
           )}
-          <p className="font-medium">
-            #{ingest.workItem.id} · {ingest.workItem.type} · {ingest.workItem.title}
-          </p>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{ingest.workItem.description}</p>
-          <ul className="mt-4 space-y-2">
-            {ingest.impact.map((m) => (
-              <li key={m.module} className="flex items-start gap-3 text-sm">
-                <span className={`rounded px-2 py-0.5 text-xs font-semibold uppercase ${riskColor[m.risk]}`}>{m.risk}</span>
-                <span>
-                  <span className="font-mono">{m.module}</span>
-                  <span className="text-slate-500"> — {m.reason}</span>
-                </span>
-              </li>
-            ))}
-            {ingest.impact.length === 0 && (
-              <li className="text-sm text-slate-500">No linked pull requests found on this ticket.</li>
-            )}
-          </ul>
-        </Section>
-      )}
-
-      {scope && (
-        <Section step={3} title="Checkpoint 1 — review the scope">
-          <p className="mb-4 text-sm text-slate-600 dark:text-slate-300">
-            <span className="font-semibold">Ticket intent:</span> {scope.ticketIntent}
-          </p>
-          <ul className="space-y-2">
-            {scope.scenarios.map((s) => (
-              <li key={s.id}>
-                <label className="flex cursor-pointer items-start gap-3 rounded-md border border-slate-200 p-3 text-sm dark:border-slate-800">
-                  <input
-                    type="checkbox"
-                    className="mt-1"
-                    checked={!!selected[s.id]}
-                    onChange={(e) => setSelected((p) => ({ ...p, [s.id]: e.target.checked }))}
-                  />
-                  <span className="flex-1">
-                    <span className="font-medium">{s.title}</span>
-                    <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-xs uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                      {s.category}
-                    </span>
-                    {s.possibleDuplicate && (
-                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                        similar test exists
-                      </span>
-                    )}
-                    <span className="block text-slate-500">{s.rationale}</span>
-                  </span>
-                </label>
-              </li>
-            ))}
-          </ul>
-
-          {chat.length > 0 && (
-            <ul className="mt-4 space-y-1 text-sm">
-              {chat.map((m, i) => (
-                <li key={i} className={m.role === "user" ? "text-sky-700 dark:text-sky-300" : "text-slate-500"}>
-                  <span className="font-semibold">{m.role === "user" ? "You" : "TestWise"}:</span> {m.text}
-                </li>
-              ))}
-            </ul>
-          )}
-
-          <div className="mt-4 flex gap-2">
-            <input
-              className={`${inputCls} flex-1`}
-              placeholder='Refine the scope, e.g. "add a case for exporting 10,000+ rows"'
-              value={feedback}
-              onChange={(e) => setFeedback(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && refine()}
+          <div className="grid gap-4 xl:grid-cols-[1fr_22rem]">
+            <SummaryGrid rows={rows} onChange={setRows} disabled={working} />
+            <ChatPanel
+              title="Refine summaries with AI"
+              hint='Edit the grid directly, or ask e.g. "add a negative case for an expired session" or "merge S2 and S5".'
+              placeholder="Ask TestWise to change the summaries…"
+              messages={summaryChat}
+              busy={busy === "refineSummaries"}
+              disabled={working && busy !== "refineSummaries"}
+              onSend={refineSummaries}
             />
-            <button className={buttonCls} onClick={refine} disabled={busy !== null || !feedback.trim()}>
-              {busy === "scope" ? "Updating…" : "Send"}
-            </button>
           </div>
-
-          <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
-            <button className={buttonCls} onClick={generate} disabled={busy !== null || selectedCount === 0}>
-              {busy === "generate" ? "Generating…" : `Approve & generate ${selectedCount} test case${selectedCount === 1 ? "" : "s"}`}
-            </button>
+          <div className="mt-4">
+            <Warnings items={summaryWarnings} />
           </div>
         </Section>
       )}
 
-      {testCases && (
-        <Section step={4} title="Review & publish to Azure Test Plans">
-          <ul className="space-y-2">
-            {testCases.map((tc) => (
-              <li key={tc.scenarioId} className="rounded-md border border-slate-200 dark:border-slate-800">
-                <details>
-                  <summary className="flex cursor-pointer items-center gap-3 px-3 py-2 text-sm">
-                    <span className="flex-1 font-medium">{tc.title}</span>
-                    <span className="text-xs text-slate-500">P{tc.priority} · {tc.steps.length} steps</span>
-                  </summary>
-                  <div className="space-y-2 border-t border-slate-200 px-3 py-3 text-sm dark:border-slate-800">
-                    <p className="text-slate-500">
-                      <span className="font-semibold">Preconditions:</span> {tc.preconditions}
-                    </p>
-                    <ol className="list-decimal space-y-1 pl-5">
-                      {tc.steps.map((s, i) => (
-                        <li key={i}>
-                          {s.action} <span className="text-slate-500">→ {s.expected}</span>
-                        </li>
-                      ))}
-                    </ol>
-                    {tc.helpDocRefs.length > 0 && (
-                      <p className="text-xs text-slate-500">Grounded in: {tc.helpDocRefs.join("; ")}</p>
-                    )}
-                    <button
-                      className="text-xs text-red-600 hover:underline"
-                      onClick={() => setTestCases((all) => all?.filter((t) => t.scenarioId !== tc.scenarioId) ?? null)}
-                    >
-                      Remove from export
-                    </button>
-                  </div>
-                </details>
-              </li>
-            ))}
-          </ul>
-
-          <div className="mt-5 flex items-center gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
-            <button className={buttonCls} onClick={publish} disabled={busy !== null || testCases.length === 0}>
-              {busy === "publish" ? "Publishing…" : `Publish ${testCases.length} to Azure Test Plans`}
+      {testType && testCases && (
+        <Section
+          step={3}
+          title={`${typeLabel[testType]} test cases`}
+          actions={
+            <button
+              className={primaryButtonCls}
+              onClick={openPreview}
+              disabled={working || testCases.length === 0 || uploadStage !== null}
+            >
+              Upload To Azure
             </button>
-            <span className="text-xs text-slate-500">Uses the Test Plan and Suite IDs above.</span>
-          </div>
-
-          {published && (
-            <div className="mt-4 text-sm">
-              {published.mocked && <p className="mb-1 text-amber-700 dark:text-amber-300">Mock publish — nothing was written to ADO.</p>}
-              <ul className="space-y-1">
-                {published.items.map((i) => (
-                  <li key={i.scenarioId}>
-                    {i.error ? (
-                      <span className="text-red-600">✗ {i.title}: {i.error}</span>
-                    ) : (
-                      <span>
-                        ✓ {i.title} —{" "}
-                        {i.url && i.url !== "#" ? (
-                          <a className="text-sky-600 underline" href={i.url} target="_blank" rel="noreferrer">
-                            #{i.workItemId}
-                          </a>
-                        ) : (
-                          <span>#{i.workItemId}</span>
-                        )}
-                      </span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-              {published.suiteError && <p className="mt-2 text-red-600">Could not add to suite: {published.suiteError}</p>}
+          }
+        >
+          <div className="grid gap-4 xl:grid-cols-[1fr_22rem]">
+            <div>
+              {testCases.length > 0 ? (
+                <TestCaseEditor
+                  testCases={testCases}
+                  onChange={editTestCases}
+                  disabled={working || uploadStage === "confirmed"}
+                />
+              ) : (
+                <p className="text-sm text-slate-500">All test cases were removed. Generate them again from step 2.</p>
+              )}
             </div>
-          )}
+            <ChatPanel
+              title="Refine test cases with AI"
+              hint='Edit any field directly, or ask e.g. "add a step to verify the audit log" or "make S3 priority 1".'
+              placeholder="Ask TestWise to change the test cases…"
+              messages={caseChat}
+              busy={busy === "refineCases"}
+              disabled={testCases.length === 0 || uploadStage === "confirmed" || (working && busy !== "refineCases")}
+              onSend={refineCases}
+            />
+          </div>
+          <div className="mt-4">
+            <Warnings items={caseWarnings} />
+          </div>
         </Section>
+      )}
+
+      {testCases && uploadStage && (
+        <Section
+          step={4}
+          title="Preview & upload to Azure Test Plans"
+          actions={
+            uploadStage === "preview" ? (
+              <span className="text-xs text-slate-500">Review, then confirm to choose the plan and suite.</span>
+            ) : undefined
+          }
+        >
+          <UploadPanel
+            testCases={testCases}
+            stage={uploadStage}
+            planId={planId}
+            suiteId={suiteId}
+            onPlanId={setPlanId}
+            onSuiteId={setSuiteId}
+            onConfirm={confirmUpload}
+            onBack={() => setUploadStage(null)}
+            onUpload={upload}
+            busy={busy === "upload"}
+            result={result}
+          />
+        </Section>
+      )}
+
+      {!analysis && !working && (
+        <p className="text-center text-xs text-slate-500">
+          Enter a work item ID and click <span className="font-semibold">Analyze</span> to start.{" "}
+          <button className={`${secondaryButtonCls} ml-2 px-2 py-1 text-xs`} onClick={() => setWorkItemId("12345")}>
+            Use sample ID
+          </button>
+        </p>
       )}
     </div>
   );
