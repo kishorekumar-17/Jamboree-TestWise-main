@@ -1,0 +1,5 @@
+# CODEOWNERS file indicates the owner for various files in this repository.
+# See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default owner if no other more specific rules match.
+@Trimble-Construction/cms-core-services
